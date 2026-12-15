@@ -584,6 +584,8 @@ static int nvs_sector_close(struct nvs_fs *fs)
 {
 	struct nvs_ate close_ate;
 	size_t ate_size;
+	uint32_t ate_wra_prev = fs->ate_wra;
+	int rc;
 
 	ate_size = nvs_al_size(fs, sizeof(struct nvs_ate));
 
@@ -597,7 +599,19 @@ static int nvs_sector_close(struct nvs_fs *fs)
 
 	nvs_ate_crc8_update(&close_ate);
 
-	(void)nvs_flash_ate_wrt(fs, &close_ate);
+	rc = nvs_flash_ate_wrt(fs, &close_ate);
+	if (rc) {
+		/* The sector could not be closed. Advancing anyway would let gc and
+		 * the next writes land in the following sector while this one stays
+		 * open; nvs_startup() would then pick this sector as the write
+		 * sector, find the gc done marker and erase the following sector,
+		 * silently dropping everything written after this point. Keep the
+		 * write position and report the error instead.
+		 */
+		LOG_ERR("Failed to close sector at %x: %d", ate_wra_prev & ADDR_SECT_MASK, rc);
+		fs->ate_wra = ate_wra_prev;
+		return rc;
+	}
 
 	nvs_sector_advance(fs, &fs->ate_wra);
 
