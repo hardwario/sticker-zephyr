@@ -542,6 +542,65 @@ ZTEST_F(nvs, test_nvs_corrupted_sector_close_operation)
 #endif /* CONFIG_TEST_NVS_SIMULATOR */
 
 /**
+ * @brief Test that a failed sector close is reported and does not lose data.
+ *
+ * The close ATE slot of sector 0 is pre-programmed so that writing the close
+ * ATE fails. NVS must return the error from nvs_write() instead of moving on
+ * to the next sector; otherwise the next mount finds sector 0 open, takes it
+ * as the write sector and erases the following sector, so values written
+ * after the failure silently revert.
+ */
+ZTEST_F(nvs, test_nvs_sector_close_write_failure)
+{
+	int err;
+	ssize_t len;
+	uint32_t val = 0;
+	uint32_t rd;
+	uint32_t close_slot;
+	const uint8_t junk[8] = {0};
+	size_t ate_size;
+
+	err = flash_erase(flash_dev, fixture->fs.offset,
+			  fixture->fs.sector_size * fixture->fs.sector_count);
+	zassert_true(err == 0, "flash_erase failed: %d", err);
+
+	err = nvs_mount(&fixture->fs);
+	zassert_true(err == 0, "nvs_mount call failure: %d", err);
+
+	/* Make the close ATE slot of sector 0 unprogrammable. */
+	ate_size = ROUND_UP(sizeof(struct nvs_ate),
+			    fixture->fs.flash_parameters->write_block_size);
+	close_slot = fixture->fs.offset + fixture->fs.sector_size - ate_size;
+	err = flash_write(flash_dev, close_slot, junk, sizeof(junk));
+	zassert_true(err == 0, "flash_write failed: %d", err);
+
+	/* Fill sector 0 until a write needs the next sector. */
+	for (;;) {
+		val++;
+		len = nvs_write(&fixture->fs, 1, &val, sizeof(val));
+		if (len < 0) {
+			break;
+		}
+		zassert_true(val < 10000, "sector close never attempted");
+	}
+	zassert_equal(len, -EIO, "expected -EIO from failed sector close, got %d", (int)len);
+
+	/* The last value that was acknowledged must survive a remount. */
+	fixture->fs.ready = false;
+	err = nvs_mount(&fixture->fs);
+	zassert_true(err == 0, "nvs_mount call failure: %d", err);
+
+	len = nvs_read(&fixture->fs, 1, &rd, sizeof(rd));
+	zassert_equal(len, sizeof(rd), "nvs_read failed: %d", (int)len);
+	zassert_equal(rd, val - 1, "value lost after remount: %u != %u", rd, val - 1);
+
+	/* Leave a clean flash for the following tests. */
+	err = flash_erase(flash_dev, fixture->fs.offset,
+			  fixture->fs.sector_size * fixture->fs.sector_count);
+	zassert_true(err == 0, "flash_erase failed: %d", err);
+}
+
+/**
  * @brief Test case when storage become full, so only deletion is possible.
  */
 ZTEST_F(nvs, test_nvs_full_sector)
